@@ -68,6 +68,8 @@ async function liefere(req) {
   const url = new URL(req.url);
   let pfad = decodeURIComponent(url.pathname.slice(DECK_PFAD.length));
   if (pfad === "" || pfad.endsWith("/")) pfad += "index.html";
+  // Beim Seitenaufruf die Dateiliste neu holen: sonst liefert ein noch laufender Service Worker nach einem Update die alte Version
+  if (req.mode === "navigate") { karte = null; merk.clear(); }
   if (!(await bereit())) {
     if (req.mode === "navigate") return Response.redirect(BASIS, 302);
     return new Response("gesperrt", { status: 401 });
