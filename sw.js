@@ -27,23 +27,28 @@ async function entschluessle(buf) {
   const b = new Uint8Array(buf);
   return crypto.subtle.decrypt({ name: "AES-GCM", iv: b.slice(0, 12) }, cek, b.slice(12));
 }
-async function bereit() {
+let laden = null;
+/* neu = true beim Seitenaufruf: Dateiliste frisch holen (nach einem Update zeigt sie auf neue Dateien).
+   Gleichzeitige Abrufe teilen sich einen Ladevorgang; bis er fertig ist, gilt die bisherige Liste weiter. */
+async function bereit(neu) {
   if (!cek) {
     const roh = await idb("get");
     if (!roh) return false;
     cek = await crypto.subtle.importKey("raw", roh, "AES-GCM", false, ["decrypt"]);
   }
-  if (!karte) {
-    const a = await fetch(BASIS + "d/karte.dat", { cache: "no-cache" });
-    try {
-      karte = JSON.parse(new TextDecoder().decode(await entschluessle(await a.arrayBuffer())));
-    } catch (e) {
-      // Neuer Bau = neuer Schluessel. Alten verwerfen, Passwort neu abfragen.
-      cek = null; karte = null; await idb("del");
-      return false;
-    }
+  if (neu || !karte) {
+    if (!laden) laden = (async () => {
+      const a = await fetch(BASIS + "d/karte.dat", { cache: "no-cache" });
+      try {
+        karte = JSON.parse(new TextDecoder().decode(await entschluessle(await a.arrayBuffer())));
+      } catch (e) {
+        // Neuer Bau = neuer Schluessel. Alten verwerfen, Passwort neu abfragen.
+        cek = null; karte = null; merk.clear(); await idb("del");
+      }
+    })().finally(() => { laden = null; });
+    await laden;
   }
-  return true;
+  return !!(cek && karte);
 }
 
 self.addEventListener("install", () => self.skipWaiting());
@@ -68,21 +73,19 @@ async function liefere(req) {
   const url = new URL(req.url);
   let pfad = decodeURIComponent(url.pathname.slice(DECK_PFAD.length));
   if (pfad === "" || pfad.endsWith("/")) pfad += "index.html";
-  // Beim Seitenaufruf die Dateiliste neu holen: sonst liefert ein noch laufender Service Worker nach einem Update die alte Version
-  if (req.mode === "navigate") { karte = null; merk.clear(); }
-  if (!(await bereit())) {
+  if (!(await bereit(req.mode === "navigate"))) {
     if (req.mode === "navigate") return Response.redirect(BASIS, 302);
     return new Response("gesperrt", { status: 401 });
   }
-  const eintrag = karte[pfad];
+  const eintrag = karte && karte[pfad];
   if (!eintrag) return new Response("nicht vorhanden", { status: 404 });
   const [name, typ] = eintrag;
-  let daten = merk.get(pfad);
+  let daten = merk.get(name);   // nach Dateiname, damit nach einem Update nichts Altes kommt
   if (!daten) {
     const a = await fetch(BASIS + "d/" + name + ".dat");
     if (!a.ok) return new Response("Ladefehler", { status: 502 });
     daten = await entschluessle(await a.arrayBuffer());
-    if (typ.startsWith("video/")) merk.set(pfad, daten);
+    if (typ.startsWith("video/")) merk.set(name, daten);
   }
   const kopf = { "Content-Type": typ, "Cache-Control": "no-store", "Accept-Ranges": "bytes" };
   const bereich = req.headers.get("Range");
