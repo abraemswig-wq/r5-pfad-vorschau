@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>REHAB FIVE · Behandlungspfade</title>
+<style>
+  :root { --ink:#1F342D; --paper:#FFFFFF; --accent:#D99129; --muted:#9BAAA4; --line:#33493F; --warn:#E8C06A; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--ink); color: var(--paper);
+    font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  main { min-height: 100%; display: grid; place-items: center; padding: 24px 16px; }
+  .karte { width: 100%; max-width: 420px; }
+  .kicker { color: var(--accent); font-weight: 700; letter-spacing: .14em; text-transform: uppercase; font-size: 13px; margin: 0 0 14px; }
+  h1 { font-size: 34px; line-height: 1.1; margin: 0 0 10px; }
+  p { color: var(--muted); line-height: 1.5; margin: 0 0 28px; font-size: 16px; }
+  label { display: block; font-size: 14px; margin-bottom: 8px; color: var(--muted); }
+  input { width: 100%; font: inherit; font-size: 18px; padding: 14px 16px; border-radius: 10px;
+    border: 1px solid var(--line); background: rgba(255,255,255,.06); color: var(--paper); }
+  input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+  button { margin-top: 14px; width: 100%; font: inherit; font-weight: 700; font-size: 17px; padding: 14px;
+    border: 0; border-radius: 10px; background: var(--accent); color: var(--ink); cursor: pointer; }
+  button:disabled { opacity: .6; cursor: progress; }
+  .meldung { min-height: 24px; margin-top: 14px; color: var(--warn); font-size: 15px; }
+  .fuss { margin-top: 40px; font-size: 13px; color: var(--muted); }
+  .fuss b { color: var(--paper); }
+</style>
+</head>
+<body>
+<main>
+  <form class="karte" id="tor" autocomplete="off">
+    <p class="kicker">REHAB FIVE</p>
+    <h1>Behandlungspfade · Prototyp</h1>
+    <p>Interner Arbeitsstand. Bitte keine echten Patientendaten eingeben. Bitte das Passwort eingeben.</p>
+    <label for="pw">Passwort</label>
+    <input id="pw" type="password" autocomplete="current-password" required autofocus>
+    <button id="los" type="submit">Öffnen</button>
+    <div class="meldung" id="meldung" role="status"></div>
+  </form>
+</main>
+<script>
+(async () => {
+  const meld = (t) => (document.getElementById("meldung").textContent = t);
+  const knopf = document.getElementById("los");
+  const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  const zuB64 = (buf) => { let s = ""; new Uint8Array(buf).forEach((x) => (s += String.fromCharCode(x))); return btoa(s); };
+  const warte = (ms) => new Promise((ok) => setTimeout(() => ok(null), ms));
+  const ss = {
+    get: (k) => { try { return sessionStorage.getItem(k); } catch (e) { return null; } },
+    set: (k, v) => { try { sessionStorage.setItem(k, v); } catch (e) {} },
+    del: (k) => { try { sessionStorage.removeItem(k); } catch (e) {} },
+  };
+  if (!window.crypto || !crypto.subtle) {
+    meld("Dieser Browser kann die App nicht öffnen. Bitte Chrome, Safari, Edge oder Firefox in aktueller Version nutzen.");
+    knopf.disabled = true; return;
+  }
+
+  /* Weg 1: Service Worker entschlüsselt unter app/.
+     Weg 2 (direkt): ohne Service Worker, z. B. privates Fenster, Vorschau aus WhatsApp/Mail
+     oder wenn Safari nach dem Entsperren wieder hier landet. Dann entschlüsselt diese Seite selbst. */
+  let swOk = false, reg = null;
+  const vorbereitet = (async () => {
+    swOk = "serviceWorker" in navigator && !ss.get("r5-direkt");
+    const versuch = +ss.get("r5-versuch") || 0; ss.del("r5-versuch");
+    if (versuch && Date.now() - versuch < 30000) { swOk = false; ss.set("r5-direkt", "1"); }
+    if (swOk) {
+      try {
+        reg = await Promise.race([
+          (async () => { const r = await navigator.serviceWorker.register("sw.js"); await navigator.serviceWorker.ready; return r; })(),
+          warte(6000),
+        ]);
+      } catch (e) { reg = null; }
+      if (!reg) { swOk = false; ss.set("r5-direkt", "1"); }
+    }
+    if (swOk) {
+      try {
+        const t = await fetch("app/data.js", { cache: "no-store" });
+        if (t.ok && navigator.serviceWorker.controller) { location.replace("app/"); return; }
+      } catch (e) {}
+    } else {
+      const k = ss.get("r5-cek");
+      if (k) { try { await direkt(b64(k)); return; } catch (e) { console.error(e); ss.del("r5-cek"); meld(""); } }
+    }
+    return true;
+  })().catch((e) => { console.error(e); swOk = false; return true; });
+
+  document.getElementById("tor").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    knopf.disabled = true; meld("Wird geprüft …");
+    try {
+      await vorbereitet;
+      const pw = new TextEncoder().encode(document.getElementById("pw").value);
+      const basis = await crypto.subtle.importKey("raw", pw, "PBKDF2", false, ["deriveKey"]);
+      const liste = await (await fetch("d/keys.json", { cache: "no-store" })).json();
+      let roh = null;
+      for (const e of liste) {
+        const kek = await crypto.subtle.deriveKey(
+          { name: "PBKDF2", salt: b64(e.s), iterations: 250000, hash: "SHA-256" },
+          basis, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+        const k = b64(e.k);
+        try { roh = await crypto.subtle.decrypt({ name: "AES-GCM", iv: k.slice(0, 12) }, kek, k.slice(12)); break; }
+        catch (x) {}
+      }
+      if (!roh) { meld("Das Passwort stimmt nicht."); knopf.disabled = false; return; }
+      ss.set("r5-cek", zuB64(roh));
+      if (swOk) {
+        const sw = reg.active || navigator.serviceWorker.controller;
+        const ok = await Promise.race([new Promise((fertig) => {
+          navigator.serviceWorker.addEventListener("message", function h(m) {
+            if (m.data && m.data.typ === "gespeichert") { navigator.serviceWorker.removeEventListener("message", h); fertig(true); }
+          });
+          sw.postMessage({ typ: "schluessel", roh });
+        }), warte(6000)]);
+        if (ok && navigator.serviceWorker.controller) {
+          meld("Wird geöffnet …");
+          ss.set("r5-versuch", String(Date.now()));
+          location.href = "app/";
+          return;
+        }
+        ss.set("r5-direkt", "1");
+      }
+      await direkt(roh);
+    } catch (x) {
+      console.error(x);
+      meld("Das hat nicht geklappt. Bitte die Seite neu laden und noch einmal versuchen.");
+      knopf.disabled = false;
+    }
+  });
+
+  async function direkt(roh) {
+    meld("Wird geöffnet …");
+    const cek = await crypto.subtle.importKey("raw", roh, "AES-GCM", false, ["decrypt"]);
+    const auf = async (name) => {
+      const r = await fetch("d/" + name + ".dat", { cache: "no-cache" });
+      if (!r.ok) throw new Error("Datei fehlt: " + name);
+      const b = new Uint8Array(await r.arrayBuffer());
+      return crypto.subtle.decrypt({ name: "AES-GCM", iv: b.slice(0, 12) }, cek, b.slice(12));
+    };
+    const karte = JSON.parse(new TextDecoder().decode(await auf("karte")));
+    const urls = new Map(), laeuft = new Map();
+    const pfadVon = (s) => {
+      if (!s || typeof s !== "string" || /^([a-z][a-z0-9+.-]*:|\/|#)/i.test(s)) return null;
+      const p = s.replace(/^\.\//, "").split(/[?#]/)[0];
+      return karte[p] ? p : null;
+    };
+    const blobUrl = (p) => {
+      if (urls.has(p)) return Promise.resolve(urls.get(p));
+      if (!laeuft.has(p)) laeuft.set(p, (async () => {
+        const [name, typ] = karte[p];
+        let d = await auf(name);
+        if (p.endsWith(".css")) d = await ersetzen(new TextDecoder().decode(d), /url\(\s*["']?([^"')]+)["']?\s*\)/g, (u) => `url("${u}")`);
+        const u = URL.createObjectURL(new Blob([d], { type: typ }));
+        urls.set(p, u); return u;
+      })());
+      return laeuft.get(p);
+    };
+    async function ersetzen(text, re, form) {
+      const treffer = [...text.matchAll(re)].map((m) => pfadVon(m[1])).filter(Boolean);
+      await Promise.all([...new Set(treffer)].map(blobUrl));
+      return text.replace(re, (ganz, s) => { const p = pfadVon(s); return p ? form(urls.get(p), ganz) : ganz; });
+    }
+    let html = new TextDecoder().decode(await auf(karte["index.html"][0]));
+    html = await ersetzen(html, /(?:src|href)="([^"]+)"/g, (u, ganz) => ganz.replace(/"[^"]+"/, `"${u}"`));
+    meld("Wird geöffnet …");
+
+    /* Zur Laufzeit: Bilder, Hintergründe und fetch-Abrufe auf entschlüsselte Blobs umbiegen */
+    const roFetch = window.fetch.bind(window);
+    window.__r5v = {
+      start() {
+        window.fetch = async (input, init) => {
+          const s = typeof input === "string" ? input : input instanceof URL ? input.href : null;
+          const p = s && (!init || !init.method || init.method === "GET") ? pfadVon(s) : null;
+          return p ? roFetch(await blobUrl(p)) : roFetch(input, init);
+        };
+        const fix = (el) => {
+          if (el.nodeType !== 1) return;
+          for (const a of ["src", "poster"]) {
+            const p = pfadVon(el.getAttribute(a));
+            if (p) blobUrl(p).then((u) => el.setAttribute(a, u));
+          }
+          const st = el.getAttribute("style");
+          if (st && st.includes("url(")) ersetzen(st, /url\(\s*["']?([^"')]+)["']?\s*\)/g, (u) => `url("${u}")`).then((n) => { if (n !== st) el.setAttribute("style", n); });
+          if (el.tagName === "A" && /\.html$/.test(pfadVon(el.getAttribute("href")) || "")) {
+            el.addEventListener("click", (e) => { e.preventDefault(); alert("Diese Zusatzseite öffnet sich nur im normalen Safari- oder Chrome-Fenster (nicht privat, nicht aus WhatsApp oder Mail heraus)."); });
+          }
+        };
+        const alle = (root) => { fix(root); root.querySelectorAll && root.querySelectorAll("[src],[style],[poster],a[href]").forEach(fix); };
+        new MutationObserver((ms) => ms.forEach((m) => m.type === "attributes" ? fix(m.target) : m.addedNodes.forEach(alle)))
+          .observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["src", "style", "poster", "href"] });
+        document.addEventListener("DOMContentLoaded", () => alle(document.documentElement));
+      },
+    };
+    html = html.replace(/<head>/i, '<head><script>window.__r5v.start()<\/script>');
+    document.open(); document.write(html); document.close();
+  }
+})();
+</script>
+</body>
+</html>
